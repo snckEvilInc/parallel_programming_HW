@@ -1,0 +1,528 @@
+#include <math.h>
+#include <mpi.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TAG_REQ         100
+#define TAG_REPLY_COUNT 101
+#define TAG_REPLY_TASKS 102
+
+#define REQ_SHUTDOWN      -1
+#define REQ_WORK_URGENT    1
+#define REQ_WORK_PREFETCH  2
+
+#define DEFAULT_NUM_LISTS      5
+#define DEFAULT_TASKS_PER_PROC 240
+#define DEFAULT_WEIGHT_L       10000
+#define MIN_SHARE_TASKS        2
+
+typedef struct {
+    int *tasks;               /* Буфер очереди заданий [head, tail) */
+    int head;                 /* Индекс следующего задания для рабочего потока */
+    int tail;                 /* Индекс конца списка (добавление и отдача с хвоста) */
+    int capacity;             /* Текущая вместимость буфера tasks */
+    int max_batch;            /* Максимальный размер одной пересылаемой пачки */
+
+    pthread_mutex_t mutex;
+    pthread_cond_t cond_fetch; /* Сигнал фоновому потоку подкачки */
+    pthread_cond_t cond_work;  /* Сигнал рабочему потоку о поступлении заданий */
+
+    int rank;
+    int size;
+    int mode;                 /* 0 = без балансировки, 1 = 2 потока, 2 = 3 потока */
+    int prefetch_threshold;   /* Порог остатка заданий для запуска фоновой подкачки */
+
+    /* Состояние взаимодействия рабочего и фонового потоков (для mode == 2) */
+    bool fetch_requested;
+    bool fetch_urgent;
+    bool fetcher_active;
+    bool prefetch_suppressed;
+    bool no_more_work;
+    bool shutdown;
+
+    /* Статистика простоя и подкачек */
+    long prefetch_hits;
+    long urgent_hits;
+    double worker_wait_time;
+} SharedState;
+
+/* Добавление пачки заданий в хвост локальной очереди*/
+static void append_tasks_locked(SharedState *state, const int *buf, int count) {
+    int remaining = state->tail - state->head;
+    if (state->tail + count > state->capacity) {
+        if (state->head > 0 && remaining > 0) {
+            memmove(state->tasks, &state->tasks[state->head],
+                    (size_t)remaining * sizeof(int));
+        }
+        state->head = 0;
+        state->tail = remaining;
+
+        if (state->tail + count > state->capacity) {
+            int new_cap = state->capacity * 2;
+            while (new_cap < state->tail + count) {
+                new_cap *= 2;
+            }
+            int *new_tasks = (int *)realloc(state->tasks, (size_t)new_cap * sizeof(int));
+            if (!new_tasks) {
+                fprintf(stderr, "[Rank %d] Ошибка realloc буфера заданий\n", state->rank);
+                MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+            }
+            state->tasks = new_tasks;
+            state->capacity = new_cap;
+        }
+    }
+    memcpy(&state->tasks[state->tail], buf, (size_t)count * sizeof(int));
+    state->tail += count;
+}
+
+/* Поток 2: обслуживание входящих запросов от других процессов */
+static void *responder_thread(void *arg) {
+    SharedState *state = (SharedState *)arg;
+    int *send_buf = (int *)malloc((size_t)state->max_batch * sizeof(int));
+    if (!send_buf) {
+        fprintf(stderr, "[Rank %d] Ошибка выделения памяти в responder_thread\n", state->rank);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    MPI_Status status;
+    int req_msg = 0;
+
+    while (1) {
+        MPI_Recv(&req_msg, 1, MPI_INT, MPI_ANY_SOURCE, TAG_REQ,
+                 MPI_COMM_WORLD, &status);
+
+        if (req_msg == REQ_SHUTDOWN) {
+            break;
+        }
+
+        int requester = status.MPI_SOURCE;
+        int share_count = 0;
+
+        pthread_mutex_lock(&state->mutex);
+        int remaining = state->tail - state->head;
+        if (state->mode != 0) {
+            int min_needed = (req_msg == REQ_WORK_PREFETCH)
+                                 ? (2 * state->prefetch_threshold + MIN_SHARE_TASKS)
+                                 : MIN_SHARE_TASKS;
+            if (remaining >= min_needed) {
+                share_count = remaining / 2;
+                if (share_count > state->max_batch) {
+                    share_count = state->max_batch;
+                }
+                int start_idx = state->tail - share_count;
+                memcpy(send_buf, &state->tasks[start_idx],
+                       (size_t)share_count * sizeof(int));
+                state->tail -= share_count;
+            }
+        }
+        pthread_mutex_unlock(&state->mutex);
+
+        MPI_Send(&share_count, 1, MPI_INT, requester, TAG_REPLY_COUNT, MPI_COMM_WORLD);
+        if (share_count > 0) {
+            MPI_Send(send_buf, share_count, MPI_INT, requester, TAG_REPLY_TASKS,
+                     MPI_COMM_WORLD);
+        }
+    }
+
+    free(send_buf);
+    return NULL;
+}
+
+/* Поток 3 (только для mode == 2): упреждающая фоновая подкачка заданий */
+static void *prefetcher_thread(void *arg) {
+    SharedState *state = (SharedState *)arg;
+    int *recv_buf = (int *)malloc((size_t)state->max_batch * sizeof(int));
+    if (!recv_buf) {
+        fprintf(stderr, "[Rank %d] Ошибка выделения памяти в prefetcher_thread\n", state->rank);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    while (1) {
+        pthread_mutex_lock(&state->mutex);
+        while (!state->fetch_requested && !state->shutdown) {
+            pthread_cond_wait(&state->cond_fetch, &state->mutex);
+        }
+        if (state->shutdown) {
+            pthread_mutex_unlock(&state->mutex);
+            break;
+        }
+
+        bool urgent = state->fetch_urgent;
+        state->fetch_requested = false;
+        state->fetch_urgent = false;
+        state->fetcher_active = true;
+        pthread_mutex_unlock(&state->mutex);
+
+        /* Обход остальных процессов по кольцу на фоне счёта */
+        int req_msg = urgent ? REQ_WORK_URGENT : REQ_WORK_PREFETCH;
+        bool got_work = false;
+        int recv_count = 0;
+
+        for (int offset = 1; offset < state->size; ++offset) {
+            int target = (state->rank + offset) % state->size;
+            MPI_Send(&req_msg, 1, MPI_INT, target, TAG_REQ, MPI_COMM_WORLD);
+            MPI_Recv(&recv_count, 1, MPI_INT, target, TAG_REPLY_COUNT,
+                     MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+            if (recv_count > 0) {
+                MPI_Recv(recv_buf, recv_count, MPI_INT, target, TAG_REPLY_TASKS,
+                         MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                got_work = true;
+                break;
+            }
+        }
+
+        pthread_mutex_lock(&state->mutex);
+        if (got_work) {
+            append_tasks_locked(state, recv_buf, recv_count);
+            state->prefetch_suppressed = false;
+            if (urgent) {
+                state->urgent_hits++;
+            } else {
+                state->prefetch_hits++;
+            }
+            state->fetcher_active = false;
+            pthread_cond_signal(&state->cond_work);
+        } else {
+            int remaining = state->tail - state->head;
+            if (!urgent) {
+                /* Упреждающая подкачка не нашла процессов с большим запасом */
+                state->prefetch_suppressed = true;
+                if (remaining == 0) {
+                    /* Список успел опустеть — сразу переходим к срочному обходу */
+                    state->fetch_requested = true;
+                    state->fetch_urgent = true;
+                    state->fetcher_active = false;
+                } else {
+                    state->fetcher_active = false;
+                    pthread_cond_signal(&state->cond_work);
+                }
+            } else {
+                /* Срочный обход вернул 0 от всех соседей */
+                if (remaining == 0) {
+                    state->no_more_work = true;
+                }
+                state->fetcher_active = false;
+                pthread_cond_signal(&state->cond_work);
+            }
+        }
+        pthread_mutex_unlock(&state->mutex);
+    }
+
+    free(recv_buf);
+    return NULL;
+}
+
+static const char *mode_name(int mode) {
+    switch (mode) {
+        case 0: return "ВЫКЛ (без балансировки)";
+        case 1: return "2 потока (синхронная подкачка)";
+        case 2: return "3 потока (фоновая подкачка)";
+        default: return "неизвестно";
+    }
+}
+
+int main(int argc, char *argv[]) {
+    int provided = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
+
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    if (provided < MPI_THREAD_MULTIPLE) {
+        if (rank == 0) {
+            fprintf(stderr,
+                    "Ошибка: реализация MPI не поддерживает MPI_THREAD_MULTIPLE (provided=%d)\n",
+                    provided);
+        }
+        MPI_Finalize();
+        return EXIT_FAILURE;
+    }
+
+    /* Аргументы: ./load_balancing [mode: 0|1|2] [num_lists] [tasks_per_proc] [weight_L] [threshold] */
+    int mode           = (argc > 1) ? atoi(argv[1]) : 2;
+    int num_lists      = (argc > 2) ? atoi(argv[2]) : DEFAULT_NUM_LISTS;
+    int tasks_per_proc = (argc > 3) ? atoi(argv[3]) : DEFAULT_TASKS_PER_PROC;
+    int weight_L       = (argc > 4) ? atoi(argv[4]) : DEFAULT_WEIGHT_L;
+    int threshold      = (argc > 5) ? atoi(argv[5]) : (tasks_per_proc / 10);
+
+    if (threshold < 1) {
+        threshold = 1;
+    }
+
+    if (mode < 0 || mode > 2 || num_lists <= 0 || tasks_per_proc <= 0 || weight_L <= 0) {
+        if (rank == 0) {
+            fprintf(stderr,
+                    "Использование: %s [mode: 0|1|2] [num_lists] [tasks_per_proc] [weight_L] [threshold]\n",
+                    argv[0]);
+        }
+        MPI_Finalize();
+        return EXIT_FAILURE;
+    }
+
+    SharedState state;
+    memset(&state, 0, sizeof(state));
+    state.capacity = tasks_per_proc * 2;
+    state.max_batch = tasks_per_proc;
+    state.tasks = (int *)malloc((size_t)state.capacity * sizeof(int));
+    state.rank = rank;
+    state.size = size;
+    state.mode = mode;
+    state.prefetch_threshold = threshold;
+
+    int *recv_buf = (int *)malloc((size_t)state.max_batch * sizeof(int));
+    if (!state.tasks || !recv_buf) {
+        fprintf(stderr, "[Rank %d] Ошибка выделения памяти\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    pthread_mutex_init(&state.mutex, NULL);
+    pthread_cond_init(&state.cond_fetch, NULL);
+    pthread_cond_init(&state.cond_work, NULL);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+
+    pthread_t responder_tid;
+    if (pthread_create(&responder_tid, &attr, responder_thread, &state) != 0) {
+        fprintf(stderr, "[Rank %d] Не удалось создать responder_thread\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    pthread_t prefetcher_tid;
+    if (mode == 2) {
+        if (pthread_create(&prefetcher_tid, &attr, prefetcher_thread, &state) != 0) {
+            fprintf(stderr, "[Rank %d] Не удалось создать prefetcher_thread\n", rank);
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+        }
+    }
+    pthread_attr_destroy(&attr);
+
+    if (rank == 0) {
+        printf("=== Динамическая балансировка нагрузки (MPI + POSIX Threads) ===\n");
+        printf("Процессов: %d | Режим: %s | Итераций: %d | Заданий/процесс: %d | L: %d",
+               size, mode_name(mode), num_lists, tasks_per_proc, weight_L);
+        if (mode == 2) {
+            printf(" | Порог: %d", threshold);
+        }
+        printf("\n\n");
+    }
+
+    double global_res = 0.0;
+    int total_tasks_local = 0;
+    double total_start = MPI_Wtime();
+
+    for (int iter = 0; iter < num_lists; ++iter) {
+        /* 1. Инициализация локального списка заданий */
+        pthread_mutex_lock(&state.mutex);
+        for (int i = 0; i < tasks_per_proc; ++i) {
+            state.tasks[i] = abs(50 - (i % 100)) * abs(rank - (iter % size)) * weight_L;
+        }
+        state.head = 0;
+        state.tail = tasks_per_proc;
+        state.fetch_requested = false;
+        state.fetch_urgent = false;
+        state.fetcher_active = false;
+        state.prefetch_suppressed = false;
+        state.no_more_work = (size == 1);
+        pthread_mutex_unlock(&state.mutex);
+
+        MPI_Barrier(MPI_COMM_WORLD);
+
+        double iter_start = MPI_Wtime();
+        int tasks_executed = 0;
+
+        /* 2. Выполнение заданий в зависимости от выбранного режима */
+        if (mode == 2) {
+            /* Режим 3 потоков: рабочий поток только считает и сигналит фоновому потоку */
+            while (1) {
+                int repeat_num = -1;
+
+                pthread_mutex_lock(&state.mutex);
+                while (1) {
+                    int remaining = state.tail - state.head;
+                    if (remaining > 0) {
+                        repeat_num = state.tasks[state.head++];
+                        remaining--;
+
+                        if (size > 1 &&
+                            remaining <= state.prefetch_threshold &&
+                            !state.prefetch_suppressed &&
+                            !state.fetcher_active &&
+                            !state.fetch_requested) {
+                            state.fetch_requested = true;
+                            state.fetch_urgent = (remaining == 0);
+                            pthread_cond_signal(&state.cond_fetch);
+                        }
+                        break;
+                    }
+
+                    if (state.no_more_work && !state.fetcher_active && !state.fetch_requested) {
+                        break;
+                    }
+
+                    if (!state.fetcher_active && !state.fetch_requested) {
+                        state.fetch_requested = true;
+                        state.fetch_urgent = true;
+                        pthread_cond_signal(&state.cond_fetch);
+                    }
+
+                    double wait_start = MPI_Wtime();
+                    pthread_cond_wait(&state.cond_work, &state.mutex);
+                    state.worker_wait_time += (MPI_Wtime() - wait_start);
+                }
+                pthread_mutex_unlock(&state.mutex);
+
+                if (repeat_num < 0) {
+                    break;
+                }
+
+                for (int j = 0; j < repeat_num; ++j) {
+                    global_res += sqrt((double)j);
+                }
+                tasks_executed++;
+            }
+        } else {
+            /* Режим 0 (без балансировки) или 1 (2 потока: синхронная подкачка) */
+            while (1) {
+                while (1) {
+                    int repeat_num = -1;
+
+                    pthread_mutex_lock(&state.mutex);
+                    if (state.head < state.tail) {
+                        repeat_num = state.tasks[state.head++];
+                    }
+                    pthread_mutex_unlock(&state.mutex);
+
+                    if (repeat_num < 0) {
+                        break;
+                    }
+
+                    for (int j = 0; j < repeat_num; ++j) {
+                        global_res += sqrt((double)j);
+                    }
+                    tasks_executed++;
+                }
+
+                if (mode == 0 || size == 1) {
+                    break;
+                }
+
+                bool got_work = false;
+                double wait_start = MPI_Wtime();
+
+                for (int offset = 1; offset < size; ++offset) {
+                    int target = (rank + offset) % size;
+                    int req_msg = REQ_WORK_URGENT;
+                    int recv_count = 0;
+
+                    MPI_Send(&req_msg, 1, MPI_INT, target, TAG_REQ, MPI_COMM_WORLD);
+                    MPI_Recv(&recv_count, 1, MPI_INT, target, TAG_REPLY_COUNT,
+                             MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+                    if (recv_count > 0) {
+                        MPI_Recv(recv_buf, recv_count, MPI_INT, target, TAG_REPLY_TASKS,
+                                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+                        pthread_mutex_lock(&state.mutex);
+                        append_tasks_locked(&state, recv_buf, recv_count);
+                        state.urgent_hits++;
+                        pthread_mutex_unlock(&state.mutex);
+
+                        got_work = true;
+                        break;
+                    }
+                }
+
+                state.worker_wait_time += (MPI_Wtime() - wait_start);
+
+                if (!got_work) {
+                    break;
+                }
+            }
+        }
+
+        double iter_time = MPI_Wtime() - iter_start;
+        total_tasks_local += tasks_executed;
+
+        MPI_Barrier(MPI_COMM_WORLD);
+
+        double min_time = 0.0, max_time = 0.0;
+        int iter_tasks_sum = 0;
+        MPI_Reduce(&iter_time, &min_time, 1, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&iter_time, &max_time, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&tasks_executed, &iter_tasks_sum, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+
+        if (rank == 0) {
+            double imbalance = max_time - min_time;
+            double imbalance_pct = (max_time > 0.0) ? (imbalance / max_time) * 100.0 : 0.0;
+            printf("Итерация %d | min: %.4f c | max: %.4f c | дисбаланс: %.4f c (%.1f%%) | заданий: %d\n",
+                   iter + 1, min_time, max_time, imbalance, imbalance_pct, iter_tasks_sum);
+        }
+    }
+
+    double total_time = MPI_Wtime() - total_start;
+
+    /* Завершение потоков: сначала фоновый, затем приёмный */
+    if (mode == 2) {
+        pthread_mutex_lock(&state.mutex);
+        state.shutdown = true;
+        pthread_cond_signal(&state.cond_fetch);
+        pthread_mutex_unlock(&state.mutex);
+        pthread_join(prefetcher_tid, NULL);
+    }
+
+    int shutdown_msg = REQ_SHUTDOWN;
+    MPI_Send(&shutdown_msg, 1, MPI_INT, rank, TAG_REQ, MPI_COMM_WORLD);
+    pthread_join(responder_tid, NULL);
+
+    /* Сбор итоговой статистики */
+    double total_res = 0.0;
+    double sum_wait_time = 0.0;
+    int grand_total_tasks = 0;
+    long total_prefetch_hits = 0;
+    long total_urgent_hits = 0;
+
+    MPI_Reduce(&global_res, &total_res, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&total_tasks_local, &grand_total_tasks, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&state.worker_wait_time, &sum_wait_time, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&state.prefetch_hits, &total_prefetch_hits, 1, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&state.urgent_hits, &total_urgent_hits, 1, MPI_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    int *tasks_per_rank = NULL;
+    if (rank == 0) {
+        tasks_per_rank = (int *)malloc((size_t)size * sizeof(int));
+    }
+    MPI_Gather(&total_tasks_local, 1, MPI_INT, tasks_per_rank, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        printf("\n=== Итоги ===\n");
+        printf("Общее время работы:       %.4f c\n", total_time);
+        printf("Простой рабочих (сумма):  %.4f c (среднее/процесс: %.4f c)\n",
+               sum_wait_time, sum_wait_time / size);
+        printf("Подкачки (фон / срочно):  %ld / %ld\n",
+               total_prefetch_hits, total_urgent_hits);
+        printf("Выполнено заданий:        %d (ожидалось %d)\n",
+               grand_total_tasks, num_lists * tasks_per_proc * size);
+        printf("Контрольная сумма:        %.6e\n", total_res);
+        printf("Заданий по процессам:     ");
+        for (int r = 0; r < size; ++r) {
+            printf("P%d=%d%s", r, tasks_per_rank[r], (r + 1 < size) ? ", " : "\n");
+        }
+        free(tasks_per_rank);
+    }
+
+    pthread_cond_destroy(&state.cond_work);
+    pthread_cond_destroy(&state.cond_fetch);
+    pthread_mutex_destroy(&state.mutex);
+    free(state.tasks);
+    free(recv_buf);
+
+    MPI_Finalize();
+    return EXIT_SUCCESS;
+}
